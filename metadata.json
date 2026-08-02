@@ -1,0 +1,6 @@
+{
+  "name": "ComandoWeb",
+  "description": "Gestão Integrada de Prontidão e Emergências Operacionais",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
