@@ -8,7 +8,7 @@ import Login from "./pages/Login";
 import FirstAccess from "./pages/FirstAccess";
 import { AuthProvider, useAuth } from "./context/AuthContext";
 import UserHeader from "./components/UserHeader";
-import "./lib/firebase"; // initialize firebase
+import "./lib/insforge"; // initialize insforge
 
 function ProtectedRoutes() {
   const { isAuthenticated } = useAuth();

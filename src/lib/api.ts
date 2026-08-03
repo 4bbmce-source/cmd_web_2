@@ -1,9 +1,8 @@
-import { collection, doc, getDoc, getDocs, setDoc, deleteDoc, query, where, orderBy, updateDoc, Timestamp } from "firebase/firestore";
-import { db } from "./firebase";
+import { insforge } from "./insforge";
 import { format } from "date-fns";
 import { ORGANIZATIONS } from "./constants";
 
-const COLLECTION = "relatorio-operacional_daily_reports";
+const COLLECTION = "relatorio_operacional_daily_reports";
 const LOCAL_STORAGE_KEY_PREFIX = "comandoweb_offline_relatorio-operacional_";
 const SYNC_QUEUE_KEY = "comandoweb_sync_queue";
 
@@ -90,17 +89,24 @@ export async function syncPendingReports() {
 
   for (const item of queue) {
     try {
-      const ref = doc(db, COLLECTION, item.id);
       const payload = {
         ...item.data,
-        updated_at: Timestamp.now()
+        updated_at: new Date().toISOString()
       };
       
+      let res;
       if (item.isNew) {
-        await setDoc(ref, { ...payload, created_at: Timestamp.now() });
+        res = await insforge.database
+          .from(COLLECTION)
+          .insert([{ ...payload, id: item.id, created_at: new Date().toISOString() }]);
       } else {
-        await updateDoc(ref, payload);
+        res = await insforge.database
+          .from(COLLECTION)
+          .update(payload)
+          .eq("id", item.id);
       }
+
+      if (res.error) throw res.error;
 
       // Mark locally as synced
       saveLocalDraft(item.organization_id, item.reference_date, { id: item.id, ...item.data }, true);
@@ -132,32 +138,32 @@ export async function getDailyReport(organizationId: string, date: string) {
       return localDoc;
     }
 
-    const q = query(
-      collection(db, COLLECTION),
-      where("organization_id", "==", organizationId),
-      where("reference_date", "==", date)
-    );
-    const snapshot = await getDocs(q);
+    const { data: reports, error } = await insforge.database
+      .from(COLLECTION)
+      .select("*")
+      .eq("organization_id", organizationId)
+      .eq("reference_date", date);
 
-    if (snapshot.empty) {
+    if (error) throw error;
+
+    if (!reports || reports.length === 0) {
       return localDoc || null;
     }
 
     // Find the latest updated document if multiple exist
-    let bestDoc = snapshot.docs[0];
-    let bestTime = bestDoc.data().updated_at?.toMillis ? bestDoc.data().updated_at.toMillis() : 0;
+    let bestDoc = reports[0];
+    let bestTime = bestDoc.updated_at ? new Date(bestDoc.updated_at).getTime() : 0;
 
-    for (let i = 1; i < snapshot.docs.length; i++) {
-      const d = snapshot.docs[i];
-      const data = d.data();
-      const t = data.updated_at?.toMillis ? data.updated_at.toMillis() : 0;
-      if (t > bestTime || (data.status === 'completed' && bestDoc.data().status !== 'completed')) {
+    for (let i = 1; i < reports.length; i++) {
+      const d = reports[i];
+      const t = d.updated_at ? new Date(d.updated_at).getTime() : 0;
+      if (t > bestTime || (d.status === 'completed' && bestDoc.status !== 'completed')) {
         bestDoc = d;
         bestTime = t;
       }
     }
 
-    const remoteData = { id: bestDoc.id, ...bestDoc.data() } as any;
+    const remoteData = bestDoc;
 
     // Check if local draft is newer and unsynced
     if (localDoc && !localDoc._is_synced && localDoc._local_updated_at) {
@@ -168,7 +174,7 @@ export async function getDailyReport(organizationId: string, date: string) {
     saveLocalDraft(organizationId, date, remoteData, true);
     return remoteData;
   } catch (e) {
-    console.warn("Firestore fetch failed, falling back to local draft", e);
+    console.warn("InsForge fetch failed, falling back to local draft", e);
     return localDoc || null;
   }
 }
@@ -178,29 +184,32 @@ export async function getAllDailyReports(date: string) {
 
   try {
     if (typeof navigator === "undefined" || navigator.onLine) {
-      const q = query(
-        collection(db, COLLECTION),
-        where("reference_date", "==", date)
-      );
-      const snapshot = await getDocs(q);
-      snapshot.docs.forEach(docSnap => {
-        const data = docSnap.data();
-        const orgId = data.organization_id;
-        const newTime = data.updated_at?.toMillis ? data.updated_at.toMillis() : 0;
-        const existing = reportsMap[orgId];
+      const { data: reports, error } = await insforge.database
+        .from(COLLECTION)
+        .select("*")
+        .eq("reference_date", date);
 
-        if (!existing) {
-          reportsMap[orgId] = { id: docSnap.id, ...data };
-        } else {
-          const existingTime = existing.updated_at?.toMillis ? existing.updated_at.toMillis() : 0;
-          if (newTime >= existingTime || (data.status === 'completed' && existing.status !== 'completed')) {
-            reportsMap[orgId] = { id: docSnap.id, ...data };
+      if (error) throw error;
+
+      if (reports) {
+        reports.forEach(data => {
+          const orgId = data.organization_id;
+          const newTime = data.updated_at ? new Date(data.updated_at).getTime() : 0;
+          const existing = reportsMap[orgId];
+
+          if (!existing) {
+            reportsMap[orgId] = data;
+          } else {
+            const existingTime = existing.updated_at ? new Date(existing.updated_at).getTime() : 0;
+            if (newTime >= existingTime || (data.status === 'completed' && existing.status !== 'completed')) {
+              reportsMap[orgId] = data;
+            }
           }
-        }
-      });
+        });
+      }
     }
   } catch (e) {
-    console.warn("Failed to fetch all daily reports from Firestore", e);
+    console.warn("Failed to fetch all daily reports from InsForge", e);
   }
 
   // Merge local offline drafts for all OBMs
@@ -218,8 +227,7 @@ export async function getAllDailyReports(date: string) {
 }
 
 export async function createDailyReport(data: any) {
-  const newRef = doc(collection(db, COLLECTION));
-  const docId = newRef.id;
+  const docId = crypto.randomUUID();
   const payload = {
     ...data,
     id: docId
@@ -240,20 +248,27 @@ export async function createDailyReport(data: any) {
       return { ...payload, _is_synced: false };
     }
 
-    const firestorePayload = {
+    const pgPayload = {
       ...payload,
-      created_at: Timestamp.now(),
-      updated_at: Timestamp.now()
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString()
     };
-    await setDoc(newRef, firestorePayload);
+    
+    const { data: inserted, error } = await insforge.database
+      .from(COLLECTION)
+      .insert([pgPayload])
+      .select()
+      .single();
+
+    if (error) throw error;
 
     // Mark as synced locally
-    saveLocalDraft(data.organization_id, data.reference_date, firestorePayload, true);
+    saveLocalDraft(data.organization_id, data.reference_date, inserted, true);
     removeFromSyncQueue(data.organization_id, data.reference_date);
 
-    return { id: docId, ...firestorePayload, _is_synced: true };
+    return { ...inserted, _is_synced: true };
   } catch (e) {
-    console.warn("Firestore save failed, queued for offline sync:", e);
+    console.warn("InsForge save failed, queued for offline sync:", e);
     addToSyncQueue({
       id: docId,
       organization_id: data.organization_id,
@@ -291,12 +306,19 @@ export async function updateDailyReport(id: string, data: any) {
       return { ...mergedLocal, _is_synced: false };
     }
 
-    const ref = doc(db, COLLECTION, id);
     const payload = {
       ...data,
-      updated_at: Timestamp.now()
+      updated_at: new Date().toISOString()
     };
-    await setDoc(ref, payload, { merge: true });
+    
+    const { data: updated, error } = await insforge.database
+      .from(COLLECTION)
+      .update(payload)
+      .eq("id", id)
+      .select()
+      .single();
+
+    if (error) throw error;
 
     if (orgId && date) {
       saveLocalDraft(orgId, date, { ...mergedLocal, _is_synced: true }, true);
@@ -305,7 +327,7 @@ export async function updateDailyReport(id: string, data: any) {
 
     return { ...mergedLocal, _is_synced: true };
   } catch (e) {
-    console.warn("Firestore update failed, queued for offline sync:", e);
+    console.warn("InsForge update failed, queued for offline sync:", e);
     if (orgId && date) {
       addToSyncQueue({
         id,
@@ -328,9 +350,6 @@ export function getCurrentCycleDate() {
 }
 
 export function getTrafficLightStatus(report: any) {
-  const now = new Date();
-  const currentHour = now.getHours();
-  
   if (!report) {
     return 'red';
   }
@@ -346,30 +365,24 @@ export function getTrafficLightStatus(report: any) {
   return 'red';
 }
 
-
 export async function unregisterOnDuty(
   role: 'fiscal' | 'supervisor',
   date: string,
   orgId?: string
 ) {
   try {
-    const q = query(
-      collection(db, "comandoweb_on_duty_registry"),
-      where("date", "==", date)
-    );
-    const snapshot = await getDocs(q);
-    for (const d of snapshot.docs) {
-      const data = d.data();
-      if (data.role === role) {
-        if (role === 'supervisor') {
-          await deleteDoc(d.ref);
-        } else if (role === 'fiscal') {
-          if (!orgId || data.orgId === orgId || d.id.includes(orgId)) {
-            await deleteDoc(d.ref);
-          }
-        }
-      }
+    let queryBuilder = insforge.database
+      .from("comandoweb_on_duty_registry")
+      .delete()
+      .eq("date", date)
+      .eq("role", role);
+
+    if (role === 'fiscal' && orgId) {
+      queryBuilder = queryBuilder.eq("orgId", orgId);
     }
+
+    const { error } = await queryBuilder;
+    if (error) throw error;
   } catch (e) {
     console.error("Error unregistering on duty:", e);
   }
@@ -390,15 +403,19 @@ export async function registerOnDuty(
       ? `supervisor_${date}` 
       : `fiscal_${orgId || 'geral'}_${date}`;
 
-    const docRef = doc(db, "comandoweb_on_duty_registry", docId);
-    await setDoc(docRef, {
-      userId,
-      userName,
-      role,
-      date,
-      orgId: orgId || null,
-      updatedAt: Date.now()
-    });
+    const { error } = await insforge.database
+      .from("comandoweb_on_duty_registry")
+      .insert([{
+        id: docId,
+        userId,
+        userName,
+        role,
+        date,
+        orgId: orgId || null,
+        updatedAt: Date.now()
+      }]);
+
+    if (error) throw error;
   } catch (e) {
     console.error("Error registering on duty:", e);
   }
@@ -406,12 +423,14 @@ export async function registerOnDuty(
 
 export async function getOnDutyPersonnel(date: string) {
   try {
-    const q = query(
-      collection(db, "comandoweb_on_duty_registry"),
-      where("date", "==", date)
-    );
-    const snapshot = await getDocs(q);
-    const docs = snapshot.docs.map(d => ({ id: d.id, ...d.data() })) as any[];
+    const { data: docs, error } = await insforge.database
+      .from("comandoweb_on_duty_registry")
+      .select("*")
+      .eq("date", date);
+
+    if (error) throw error;
+
+    if (!docs) return [];
 
     // Unicidade estrita:
     // 1. Apenas 1 Supervisor por data (o registro com updatedAt mais recente)

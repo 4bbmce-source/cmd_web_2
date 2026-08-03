@@ -19,8 +19,7 @@ import {
 } from "lucide-react";
 import { useAuth, UserProfile } from "../context/AuthContext";
 import { formatMatricula, validatePassword, normalizeEmail } from "../lib/utils";
-import { sendPasswordResetEmail, createUserWithEmailAndPassword } from "firebase/auth";
-import { getFirebaseAuth } from "../lib/firebase";
+import { insforge } from "../lib/insforge";
 
 type Step = "identify" | "email-sent" | "create-password" | "success";
 
@@ -106,7 +105,7 @@ export default function FirstAccess() {
     }
   };
 
-  // Step 1 Submission: Validate Matricula & Email -> Send Real Firebase Auth Password Email
+  // Step 1 Submission: Validate Matricula & Email -> Send InsForge Auth Reset Password Email
   const handleSendNotification = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage("");
@@ -145,24 +144,25 @@ export default function FirstAccess() {
     const token = btoa(`${user.matricula}:${email}:${Date.now()}`);
     setActivationToken(token);
 
-    // Trigger Firebase Auth Email Reset
+    // Trigger InsForge Auth Email Reset
     setSendingEmail(true);
     try {
-      const authInstance = getFirebaseAuth();
-      await sendPasswordResetEmail(authInstance, email);
-    } catch (err: any) {
-      if (err.code === "auth/user-not-found") {
-        try {
-          const authInstance = getFirebaseAuth();
-          const tempPass = "CmdWeb#" + Math.random().toString(36).substring(2, 10) + "!";
-          await createUserWithEmailAndPassword(authInstance, email, tempPass);
-          await sendPasswordResetEmail(authInstance, email);
-        } catch (createErr) {
-          console.warn("Aviso ao criar usuário Firebase Auth:", createErr);
-        }
-      } else {
-        console.warn("Aviso ao enviar e-mail via Firebase Auth:", err);
+      const tempPass = "CmdWeb#" + Math.random().toString(36).substring(2, 10) + "!";
+      await insforge.auth.signUp({
+        email,
+        password: tempPass
+      });
+
+      const { error: resetError } = await insforge.auth.sendResetPasswordEmail({
+        email,
+        redirectTo: window.location.origin + "/primeiro-acesso"
+      });
+
+      if (resetError) {
+        console.warn("Aviso ao enviar e-mail via InsForge Auth:", resetError.message);
       }
+    } catch (err: any) {
+      console.warn("Aviso no fluxo de Primeiro Acesso:", err);
     } finally {
       setSendingEmail(false);
     }
